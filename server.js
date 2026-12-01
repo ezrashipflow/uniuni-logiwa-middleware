@@ -902,6 +902,40 @@ app.get('/reprint/:tno', async (req, res) => {
   }
 });
 
+// ─── GOFO'S ADDRESS CHECK AS A SCREEN ─────────────────────────────────────────
+// UniUni has no call that says whether a street address is serviceable (estimateshipping takes the ZIP only;
+// its /orders/addressvalidation only cleans the address and calls refused ones valid). GOFO's Delivery
+// Coverage Query does, and its remote / restricted-area answers match UniUni's: tested 2026-11-30 on 25
+// addresses UniUni refused (GOFO refused all 25) and 115 UniUni delivered (GOFO passed all 115).
+// Only an address-level "no" blocks UniUni ("Current Area {Remote Area} Not Supported", "address type {USPS}
+// is undeliverable"). "Postal code is undeliverable" means GOFO doesn't serve the ZIP, which says nothing
+// about UniUni, so it doesn't block. No GOFO login set, a timeout or any error: UniUni is quoted as before.
+const GOFO_ACCOUNT  = process.env.GOFO_ACCOUNT || '';
+const GOFO_PASSWORD = process.env.GOFO_PASSWORD || '';
+const GOFO_BASE_URL = (process.env.GOFO_BASE_URL || 'https://dmsapi.gofoexpress.com').replace(/\/+$/, '');
+const GOFO_SCREEN_TIMEOUT_MS = parseInt(process.env.GOFO_SCREEN_TIMEOUT_MS, 10) || 4000;
+const GOFO_ADDRESS_NO_RE = /Current Area \{[^}]+\} Not Supported|address type \{[^}]+\} is undeliverable/i;
+async function gofoScreen(orderCode, to) {
+  if (!GOFO_ACCOUNT || !GOFO_PASSWORD || String(to.country || 'US').toUpperCase() !== 'US') return null;
+  try {
+    const r = await axios.post(GOFO_BASE_URL + '/open-api/v2/order/verifyDeliveryByForwarder', {
+      productCode: 'GOFO Parcel Pickup',
+      orderConsignee: {
+        consigneeCountry: 'US', consigneeState: to.state, consigneeCity: to.city,
+        consigneeStreet: [to.address1, to.address2].filter(Boolean).join(' '), consigneeCode: to.postalCode,
+      },
+    }, {
+      timeout: GOFO_SCREEN_TIMEOUT_MS,
+      headers: { 'Content-Type': 'application/json', Authorization: 'Basic ' + Buffer.from(GOFO_ACCOUNT + ':' + GOFO_PASSWORD).toString('base64') },
+    });
+    const msg = String(r.data?.msgEn || r.data?.msg || '');
+    if (Number(r.data?.code) !== 200 && GOFO_ADDRESS_NO_RE.test(msg)) return msg;
+  } catch (e) {
+    console.log('[GET-RATE] ' + orderCode + ' GOFO address screen skipped (' + e.message + ')');
+  }
+  return null;
+}
+
 // ─── 1. GET RATE ──────────────────────────────────────────────────────────────
 
 app.post('/get-rate', async (req, res) => {
@@ -931,6 +965,20 @@ app.post('/get-rate', async (req, res) => {
       const known = isPoBox(getAddr(order.shipTo)) ? { poBox: true } : blockedEntry(getAddr(order.shipTo));
       if (known) {
         const why = known.poBox ? 'UniUni does not deliver to PO Boxes' : 'UniUni refused this address on ' + new Date(known.at).toISOString().slice(0, 10) + ': ' + known.reason;
+        console.log('[GET-RATE] BLOCKED ' + order.shipmentOrderCode + ' — ' + why);
+        out.push({
+          shipmentOrderCode:       order.shipmentOrderCode,
+          shipmentOrderIdentifier: order.shipmentOrderIdentifier,
+          rateList:     [],
+          isSuccessful: false,
+          message:      [why],
+        });
+        continue;
+      }
+
+      const screened = await gofoScreen(order.shipmentOrderCode, getAddr(order.shipTo));
+      if (screened) {
+        const why = 'Address is in an area carriers don\'t serve (GOFO address check: ' + screened + ')';
         console.log('[GET-RATE] BLOCKED ' + order.shipmentOrderCode + ' — ' + why);
         out.push({
           shipmentOrderCode:       order.shipmentOrderCode,
